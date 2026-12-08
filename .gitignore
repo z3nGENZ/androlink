@@ -1,0 +1,4 @@
+/androlink
+*.db
+*.db-journal
+androlink-logs/

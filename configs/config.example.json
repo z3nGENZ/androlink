@@ -1,0 +1,1 @@
+{"allow_exec":false,"allowed_commands":["getprop","dumpsys","pm","ls","cat","logcat"],"ssh_targets":[{"host":"192.168.1.20","name":"termux-phone","port":8022,"user":"u0_a123"}],"state_dir":"~/.androlink"}
