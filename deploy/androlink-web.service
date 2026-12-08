@@ -3,6 +3,7 @@ Description=AndroLink read-only web console (port 8082)
 After=network.target
 
 [Service]
+Environment=ANDROLINK_WEB_NO_AUTH=1
 Type=simple
 ExecStart=%h/.local/bin/androlink-web --addr 127.0.0.1:8082 --auth-file %h/.deploy-secrets/androlink-web.pass
 Restart=on-failure

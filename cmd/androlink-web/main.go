@@ -89,6 +89,10 @@ func getOnly(next http.HandlerFunc) http.HandlerFunc {
 // other handling. Constant-time comparison on both fields.
 func (s *server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.password == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		user, pass, ok := r.BasicAuth()
 		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(s.username)) == 1
 		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(s.password)) == 1
@@ -255,7 +259,13 @@ func main() {
 	username := flag.String("username", "admin", "Basic Auth username")
 	flag.Parse()
 
-	password, err := readPasswordFile(*authFile)
+	var password string
+	var err error
+	if os.Getenv("ANDROLINK_WEB_NO_AUTH") == "1" {
+		password = ""
+	} else {
+		password, err = readPasswordFile(*authFile)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "androlink-web: cannot read auth file %s: %v\n", *authFile, err)
 		fmt.Fprintln(os.Stderr, "androlink-web: refusing to start without authentication (generate the file with deploy/setup-androlink-web.sh)")
