@@ -22,6 +22,15 @@ androlink logs collect --all
 - **Task scheduler** — recurring device commands, persisted as JSON
 - **Structured audit log** — every action in SQLite (JSONL fallback)
 
+## Web console (read-only)
+
+`androlink-web` serves a Rex-local dashboard on port **8082**
+(`http://rex:8082`, Basic Auth, username `admin`). It shows devices,
+per-device info/health, file listings and the audit log — viewing only.
+It does **not** expose exec, push/pull, connect/disconnect or any
+mutating action; those stay CLI-only. See `cmd/androlink-web/README.md`
+and deploy with `./deploy/setup-androlink-web.sh` on Rex.
+
 ## Build
 
 ```bash

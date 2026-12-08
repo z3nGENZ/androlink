@@ -2,3 +2,4 @@
 *.db
 *.db-journal
 androlink-logs/
+/androlink-web
