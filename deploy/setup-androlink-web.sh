@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy the AndroLink read-only web console on Rex.
+# Deploy the AndroLink full-control web console on Rex.
 # Run from the androlink repo checkout on Rex:  ./deploy/setup-androlink-web.sh
 # - Generates the Basic Auth password ONCE (if missing) at
 #   ~/.deploy-secrets/androlink-web.pass (dir 0700, file 0600).
@@ -46,5 +46,5 @@ curl -sS -u "$USERNAME:$PASS" -o /tmp/androlink-web-check.json -w "HTTP %{http_c
 cat /tmp/androlink-web-check.json; echo
 echo "Unauthenticated check (must be 401):"
 curl -sS -o /dev/null -w "HTTP %{http_code}\n" http://127.0.0.1:8082/api/devices || true
-echo "Done. Console: http://rex:8082 (Basic Auth, user: $USERNAME)"
+echo "Done. Console (FULL CONTROL — actions are audit-logged): http://rex:8082 (Basic Auth, user: $USERNAME)"
 echo "Password file (do NOT share its contents): $PASS_FILE"

@@ -12,6 +12,7 @@ import (
 
 	"github.com/z3nGENZ/androlink/internal/audit"
 	"github.com/z3nGENZ/androlink/internal/controller"
+	"github.com/z3nGENZ/androlink/internal/scheduler"
 	"github.com/z3nGENZ/androlink/internal/transfer"
 	"github.com/z3nGENZ/androlink/internal/transport"
 )
@@ -46,11 +47,20 @@ func newTestServer(t *testing.T) *httptest.Server {
 	}
 	_ = log.Log("dev1", "exec", "getprop x", "ok")
 	t.Cleanup(func() { log.Close() })
-	// Note: controller gets a nil audit logger, exactly like production,
-	// so web reads never write audit events.
+	// Note: controller gets a nil audit logger in tests, so test
+	// traffic never writes audit events (production wires the real
+	// logger; see main()).
 	ctrl := controller.New(nil, &fakeTransport{})
+	ctrl.AllowExec = true
 	xfer := &transfer.Engine{Resolve: ctrl.Resolve, Log: func(_, _, _, _ string) {}}
 	srv := newServer(ctrl, xfer, log, "admin", "test-password")
+	store, err := scheduler.Load(filepath.Join(t.TempDir(), "tasks.json"))
+	if err != nil {
+		t.Fatalf("scheduler load: %v", err)
+	}
+	srv.tasks = store
+	srv.tasksPath = store.Path
+	srv.stateDir = t.TempDir()
 	return httptest.NewServer(srv.routes())
 }
 
@@ -98,7 +108,10 @@ func getAuthed(t *testing.T, ts *httptest.Server, method, path string) *http.Res
 	return resp
 }
 
-func TestReadOnlyMethodsRejected(t *testing.T) {
+// TestReadRoutesRejectPost: read routes stay GET-only even though
+// the console is now full-control; actions live on their own POST
+// routes.
+func TestReadRoutesRejectPost(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch} {
@@ -110,24 +123,152 @@ func TestReadOnlyMethodsRejected(t *testing.T) {
 	}
 }
 
-// TestNoMutatingRoutesExist: none of the mutating CLI actions may be
-// reachable over HTTP, whatever the method.
-func TestNoMutatingRoutesExist(t *testing.T) {
+func postAuthed(t *testing.T, ts *httptest.Server, path, body string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+	req.Header.Set("Authorization", basicAuth("admin", "test-password"))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+// TestExecAction: POST /api/exec runs a command through the
+// controller (AllowExec is enabled in newTestServer, like production)
+// and returns the output.
+func TestExecAction(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
-	paths := []string{
-		"/api/exec", "/api/connect", "/api/disconnect", "/api/pair",
-		"/api/files/push", "/api/files/pull", "/api/logs/collect",
-		"/api/tasks", "/api/tasks/run-due",
+
+	resp := postAuthed(t, ts, "/api/exec", `{"device":"dev1","argv":["echo","hi"]}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("exec argv: got %d, want 200", resp.StatusCode)
 	}
-	for _, p := range paths {
-		for _, method := range []string{http.MethodGet, http.MethodPost} {
-			resp := getAuthed(t, ts, method, p)
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				t.Errorf("%s %s: got 200, mutating route must not exist", method, p)
-			}
-		}
+	var body struct {
+		Device string `json:"device"`
+		Output string `json:"output"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Device != "dev1" || body.Output != "ok" {
+		t.Fatalf("exec argv: %+v", body)
+	}
+
+	// The free-form command form is split into argv.
+	resp2 := postAuthed(t, ts, "/api/exec", `{"device":"dev1","command":"echo hi"}`)
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("exec command: got %d, want 200", resp2.StatusCode)
+	}
+
+	// GET on an action route is rejected.
+	resp3 := getAuthed(t, ts, http.MethodGet, "/api/exec")
+	defer resp3.Body.Close()
+	if resp3.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/exec: got %d, want 405", resp3.StatusCode)
+	}
+}
+
+// TestExecRequiresAuth: actions sit behind the same Basic Auth as
+// reads.
+func TestExecRequiresAuth(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/exec", strings.NewReader(`{"device":"dev1","argv":["echo"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("exec without auth: got %d, want 401", resp.StatusCode)
+	}
+}
+
+// TestConnectAction: POST /api/connect reaches the controller.
+func TestConnectAction(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+	resp := postAuthed(t, ts, "/api/connect", `{"address":"dev1"}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("connect: got %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestTasksRoundtrip: add → list → run-due → remove, all over HTTP,
+// against a real scheduler store in a temp dir.
+func TestTasksRoundtrip(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	resp := postAuthed(t, ts, "/api/tasks", `{"device":"dev1","command":"echo hi","every_secs":60}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("tasks add: got %d, want 200", resp.StatusCode)
+	}
+	var task scheduler.Task
+	if err := json.NewDecoder(resp.Body).Decode(&task); err != nil {
+		t.Fatal(err)
+	}
+	if task.ID == "" || task.DeviceID != "dev1" || !task.Enabled {
+		t.Fatalf("tasks add: %+v", task)
+	}
+	if len(task.Argv) != 2 || task.Argv[0] != "echo" || task.Argv[1] != "hi" {
+		t.Fatalf("tasks add argv: %+v", task.Argv)
+	}
+
+	resp2 := getAuthed(t, ts, http.MethodGet, "/api/tasks")
+	defer resp2.Body.Close()
+	var listBody struct {
+		Tasks []*scheduler.Task `json:"tasks"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&listBody); err != nil {
+		t.Fatal(err)
+	}
+	if len(listBody.Tasks) != 1 || listBody.Tasks[0].ID != task.ID {
+		t.Fatalf("tasks list: %+v", listBody.Tasks)
+	}
+
+	// A fresh task is due immediately; run-due executes it via the
+	// fake transport and reports it as ran.
+	resp3 := postAuthed(t, ts, "/api/tasks/run-due", `{}`)
+	defer resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("tasks run-due: got %d, want 200", resp3.StatusCode)
+	}
+	var runBody struct {
+		Ran    []string          `json:"ran"`
+		Errors map[string]string `json:"errors"`
+	}
+	if err := json.NewDecoder(resp3.Body).Decode(&runBody); err != nil {
+		t.Fatal(err)
+	}
+	if len(runBody.Ran) != 1 || runBody.Ran[0] != task.ID {
+		t.Fatalf("tasks run-due: %+v", runBody)
+	}
+
+	resp4 := postAuthed(t, ts, "/api/tasks/remove", `{"id":"`+task.ID+`"}`)
+	defer resp4.Body.Close()
+	if resp4.StatusCode != http.StatusOK {
+		t.Fatalf("tasks remove: got %d, want 200", resp4.StatusCode)
+	}
+
+	resp5 := getAuthed(t, ts, http.MethodGet, "/api/tasks")
+	defer resp5.Body.Close()
+	var emptyBody struct {
+		Tasks []*scheduler.Task `json:"tasks"`
+	}
+	if err := json.NewDecoder(resp5.Body).Decode(&emptyBody); err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyBody.Tasks) != 0 {
+		t.Fatalf("tasks after remove: %+v", emptyBody.Tasks)
 	}
 }
 
@@ -187,7 +328,7 @@ func TestInfoAndHealthEndpoints(t *testing.T) {
 	}
 }
 
-func TestFilesListIsReadOnlyView(t *testing.T) {
+func TestFilesListEndpoint(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
 	resp := getAuthed(t, ts, http.MethodGet, "/api/files?device=dev1&path=/sdcard")

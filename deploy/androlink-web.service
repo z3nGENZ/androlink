@@ -1,14 +1,14 @@
 [Unit]
-Description=AndroLink read-only web console (port 8082)
+Description=AndroLink full-control web console (port 8082)
 After=network.target
 
 [Service]
-Environment=ANDROLINK_WEB_NO_AUTH=1
 Type=simple
 ExecStart=%h/.local/bin/androlink-web --addr 127.0.0.1:8082 --auth-file %h/.deploy-secrets/androlink-web.pass
 Restart=on-failure
 RestartSec=5
-# No privileges beyond the user; the console is read-only by design.
+# No privileges beyond the user. The console is full-control; every
+# action it takes is written to the audit log.
 NoNewPrivileges=true
 
 [Install]

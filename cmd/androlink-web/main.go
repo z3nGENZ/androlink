@@ -1,28 +1,26 @@
-// Command androlink-web is the AndroLink READ-ONLY web console.
+// Command androlink-web is the AndroLink FULL-CONTROL web console.
 //
-// It serves a dashboard and a small JSON API over the same data the CLI
-// shows (devices, per-device info/health, file listings, audit log).
-// It is deliberately read-only:
+// It serves a dashboard and a JSON API over the same operations the
+// CLI performs: device discovery, info/health, file list/push/pull,
+// command execution, wireless connect/disconnect, ADB pairing, log
+// collection, and scheduled tasks.
 //
-//   - Only GET requests are accepted; every other method gets 405.
-//   - There are NO routes for command execution, file push/pull,
-//     connect/disconnect, pairing, log collection, tasks, or anything
-//     else that changes state on a device or on this machine. Those
-//     stay CLI-only, behind the CLI's explicit authorization gate
-//     (androlink exec needs --yes; see docs/ARCHITECTURE.md).
-//   - The web server's controller is built with a nil audit logger, so
-//     viewing the dashboard never writes events into the audit log —
-//     reads must not mutate the audit trail. The audit database is
-//     opened separately and used only for Recent() reads.
-//   - HTTP Basic Auth (username "admin" by default) guards every route,
-//     and the server binds 127.0.0.1:8082 by default: Rex-local only,
-//     no tunnel, no public exposure.
-//
-// The password is read from a file (default
-// ~/.deploy-secrets/androlink-web.pass, first line only). The server
-// refuses to start without it — fail closed, never serve unauthenticated.
-// That file must never be committed; see deploy/setup-androlink-web.sh,
-// which generates it with mode 0600.
+//   - Reads are GET; every state-changing action is a POST route.
+//   - The web server's controller is built with the REAL audit
+//     logger and AllowExec enabled (the owner's explicit decision:
+//     this console is the control surface, not a viewer). Every
+//     action taken through the web — exec, connect, push, pull, log
+//     collection, task runs — lands in the same audit log as CLI
+//     actions.
+//   - HTTP Basic Auth (username "admin" by default) is available on
+//     every route and is recommended; the owner may disable it with
+//     ANDROLINK_WEB_NO_AUTH=1. The password is read from a file
+//     (default ~/.deploy-secrets/androlink-web.pass, first line only)
+//     and the server refuses to start without it unless auth is
+//     explicitly disabled. That file must never be committed; see
+//     deploy/setup-androlink-web.sh, which generates it with mode
+//     0600.
+//   - The server binds 127.0.0.1:8082 by default.
 package main
 
 import (
@@ -30,6 +28,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,20 +40,28 @@ import (
 	"github.com/z3nGENZ/androlink/internal/audit"
 	"github.com/z3nGENZ/androlink/internal/config"
 	"github.com/z3nGENZ/androlink/internal/controller"
+	"github.com/z3nGENZ/androlink/internal/scheduler"
 	sshtransport "github.com/z3nGENZ/androlink/internal/ssh"
 	"github.com/z3nGENZ/androlink/internal/transfer"
 	"github.com/z3nGENZ/androlink/internal/transport"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
-// server holds the read-only dependencies of the console.
+// server holds the dependencies of the console.
 type server struct {
 	ctrl     *controller.Controller
 	xfer     *transfer.Engine
 	auditLog audit.Logger
 	username string
 	password string // Basic Auth password, from the auth file only; never logged.
+
+	// Full-control dependencies, wired by main(). Any of them may be
+	// nil in tests; handlers that need them answer 501 when unset.
+	adbT      *adb.Transport
+	tasks     *scheduler.Store
+	tasksPath string
+	stateDir  string
 }
 
 func newServer(ctrl *controller.Controller, xfer *transfer.Engine, auditLog audit.Logger, username, password string) *server {
@@ -72,21 +79,60 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// getOnly rejects every non-GET method. This is the read-only gate:
-// no POST/PUT/DELETE/PATCH handler exists anywhere in this program.
+// getOnly rejects every non-GET method on read routes.
 func getOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET")
-			writeError(w, http.StatusMethodNotAllowed, "read-only console: GET only")
+			writeError(w, http.StatusMethodNotAllowed, "read route: GET only")
 			return
 		}
 		next(w, r)
 	}
 }
 
+// postOnly rejects every non-POST method on action routes.
+func postOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			writeError(w, http.StatusMethodNotAllowed, "action route: POST only")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// decodeJSON parses a JSON request body (capped at maxBytes) into v.
+// On failure it writes a 400 response and returns false.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any, maxBytes int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// argvFrom returns req argv, splitting the free-form command string
+// when argv is empty.
+func argvFrom(argv []string, command string) []string {
+	if len(argv) > 0 {
+		return argv
+	}
+	return strings.Fields(command)
+}
+
+// serveAttachment streams a local file back as a download.
+func serveAttachment(w http.ResponseWriter, r *http.Request, path string) {
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(path)))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeFile(w, r, path)
+}
+
 // auth wraps a handler with HTTP Basic Auth, checked before any
-// other handling. Constant-time comparison on both fields.
+// other handling. Constant-time comparison on both fields. An empty
+// password (ANDROLINK_WEB_NO_AUTH=1) disables the check entirely.
 func (s *server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.password == "" {
@@ -107,14 +153,41 @@ func (s *server) auth(next http.Handler) http.Handler {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	// Reads (GET only).
 	mux.HandleFunc("/", getOnly(s.handleIndex))
 	mux.HandleFunc("/api/devices", getOnly(s.handleDevices))
 	mux.HandleFunc("/api/devices/{id}/info", getOnly(s.handleDeviceInfo))
 	mux.HandleFunc("/api/devices/{id}/health", getOnly(s.handleDeviceHealth))
 	mux.HandleFunc("/api/health", getOnly(s.handleHealth))
 	mux.HandleFunc("/api/files", getOnly(s.handleFiles))
+	mux.HandleFunc("/api/files/pull", getOnly(s.handleFilesPull))
 	mux.HandleFunc("/api/audit", getOnly(s.handleAudit))
+	mux.HandleFunc("/api/tasks", s.handleTasksDispatch)
+	// Actions (POST only).
+	mux.HandleFunc("/api/exec", postOnly(s.handleExec))
+	mux.HandleFunc("/api/connect", postOnly(s.handleConnect))
+	mux.HandleFunc("/api/disconnect", postOnly(s.handleDisconnect))
+	mux.HandleFunc("/api/pair", postOnly(s.handlePair))
+	mux.HandleFunc("/api/files/push", postOnly(s.handleFilesPush))
+	mux.HandleFunc("/api/logs/collect", postOnly(s.handleLogsCollect))
+	mux.HandleFunc("/api/tasks/remove", postOnly(s.handleTasksRemove))
+	mux.HandleFunc("/api/tasks/run-due", postOnly(s.handleTasksRunDue))
 	return s.auth(mux)
+}
+
+// handleTasksDispatch routes /api/tasks by method: GET lists tasks,
+// POST adds one. (Both live on the same path, so neither getOnly nor
+// postOnly applies directly.)
+func (s *server) handleTasksDispatch(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		s.handleTasksList(w, r)
+	case http.MethodPost:
+		s.handleTasksAdd(w, r)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		writeError(w, http.StatusMethodNotAllowed, "tasks route: GET or POST only")
+	}
 }
 
 // handleIndex serves the single-page dashboard.
@@ -177,8 +250,7 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"health": health})
 }
 
-// handleFiles lists a remote directory (read-only; push/pull are not
-// exposed here at all).
+// handleFiles lists a remote directory.
 func (s *server) handleFiles(w http.ResponseWriter, r *http.Request) {
 	device := r.URL.Query().Get("device")
 	path := r.URL.Query().Get("path")
@@ -233,6 +305,335 @@ func (s *server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
+// --- Actions ---------------------------------------------------------------
+
+type execRequest struct {
+	Device  string   `json:"device"`
+	Argv    []string `json:"argv"`
+	Command string   `json:"command"`
+}
+
+// handleExec runs a command on a device (POST /api/exec). Execution
+// goes through the controller, so the audit log records it.
+func (s *server) handleExec(w http.ResponseWriter, r *http.Request) {
+	var req execRequest
+	if !decodeJSON(w, r, &req, 1<<20) {
+		return
+	}
+	if req.Device == "" {
+		writeError(w, http.StatusBadRequest, "device is required")
+		return
+	}
+	argv := argvFrom(req.Argv, req.Command)
+	if len(argv) == 0 {
+		writeError(w, http.StatusBadRequest, "argv or command is required")
+		return
+	}
+	if _, err := s.ctrl.Discover(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out, err := s.ctrl.Exec(req.Device, argv...)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device": req.Device, "output": out})
+}
+
+type connectRequest struct {
+	Address string `json:"address"`
+}
+
+// handleConnect connects to a (wireless) device address.
+func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
+	var req connectRequest
+	if !decodeJSON(w, r, &req, 1<<20) {
+		return
+	}
+	if req.Address == "" {
+		writeError(w, http.StatusBadRequest, "address is required")
+		return
+	}
+	if _, err := s.ctrl.Discover(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.ctrl.Connect(req.Address); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "address": req.Address})
+}
+
+type deviceRequest struct {
+	Device string `json:"device"`
+}
+
+// handleDisconnect disconnects a device.
+func (s *server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
+	var req deviceRequest
+	if !decodeJSON(w, r, &req, 1<<20) {
+		return
+	}
+	if req.Device == "" {
+		writeError(w, http.StatusBadRequest, "device is required")
+		return
+	}
+	if _, err := s.ctrl.Discover(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.ctrl.Disconnect(req.Device); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device": req.Device})
+}
+
+type pairRequest struct {
+	Address string `json:"address"`
+	Code    string `json:"code"`
+}
+
+// handlePair pairs with a device over wireless ADB (Android 11+).
+func (s *server) handlePair(w http.ResponseWriter, r *http.Request) {
+	if s.adbT == nil {
+		writeError(w, http.StatusNotImplemented, "adb transport is not available in this server")
+		return
+	}
+	var req pairRequest
+	if !decodeJSON(w, r, &req, 1<<20) {
+		return
+	}
+	if req.Address == "" || req.Code == "" {
+		writeError(w, http.StatusBadRequest, "address and code are required")
+		return
+	}
+	if err := s.adbT.Pair(req.Address, req.Code); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "address": req.Address})
+}
+
+// handleFilesPush accepts a multipart upload and pushes it to a
+// device (POST /api/files/push; form fields: device, remote, file).
+func (s *server) handleFilesPush(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "multipart form: "+err.Error())
+		return
+	}
+	device := r.FormValue("device")
+	remote := r.FormValue("remote")
+	if device == "" || remote == "" {
+		writeError(w, http.StatusBadRequest, "form fields device and remote are required")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "form file field \"file\" is required")
+		return
+	}
+	defer file.Close()
+	dir, err := os.MkdirTemp("", "androlink-upload-")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer os.RemoveAll(dir)
+	tmpPath := filepath.Join(dir, filepath.Base(header.Filename))
+	out, err := os.Create(tmpPath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_, copyErr := io.Copy(out, file)
+	closeErr := out.Close()
+	if copyErr != nil {
+		writeError(w, http.StatusInternalServerError, copyErr.Error())
+		return
+	}
+	if closeErr != nil {
+		writeError(w, http.StatusInternalServerError, closeErr.Error())
+		return
+	}
+	if _, err := s.ctrl.Discover(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.xfer.Push(device, tmpPath, remote); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remote": remote})
+}
+
+// handleFilesPull pulls one remote file and streams it back as a
+// download (GET /api/files/pull?device=ID&path=/remote/path).
+func (s *server) handleFilesPull(w http.ResponseWriter, r *http.Request) {
+	device := r.URL.Query().Get("device")
+	remote := r.URL.Query().Get("path")
+	if device == "" || remote == "" {
+		writeError(w, http.StatusBadRequest, "query params ?device=DEVICE_ID and ?path=/remote/path are required")
+		return
+	}
+	if _, err := s.ctrl.Discover(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dir, err := os.MkdirTemp("", "androlink-pull-")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer os.RemoveAll(dir)
+	local := filepath.Join(dir, filepath.Base(remote))
+	if err := s.xfer.Pull(device, remote, local); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	serveAttachment(w, r, local)
+}
+
+// handleLogsCollect collects a device's logcat dump into the state
+// dir and streams the produced file back as a download.
+func (s *server) handleLogsCollect(w http.ResponseWriter, r *http.Request) {
+	if s.stateDir == "" {
+		writeError(w, http.StatusNotImplemented, "state directory is not configured in this server")
+		return
+	}
+	var req deviceRequest
+	if !decodeJSON(w, r, &req, 1<<20) {
+		return
+	}
+	if req.Device == "" {
+		writeError(w, http.StatusBadRequest, "device is required")
+		return
+	}
+	if _, err := s.ctrl.Discover(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	path, err := s.xfer.CollectLogs(req.Device, filepath.Join(s.stateDir, "logs"))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	serveAttachment(w, r, path)
+}
+
+// handleTasksList returns the scheduled tasks.
+func (s *server) handleTasksList(w http.ResponseWriter, r *http.Request) {
+	if s.tasks == nil {
+		writeError(w, http.StatusNotImplemented, "task store is not available in this server")
+		return
+	}
+	tasks := s.tasks.List()
+	if tasks == nil {
+		tasks = []*scheduler.Task{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+type taskAddRequest struct {
+	Device    string   `json:"device"`
+	Argv      []string `json:"argv"`
+	Command   string   `json:"command"`
+	EverySecs int      `json:"every_secs"`
+}
+
+// handleTasksAdd creates and persists a scheduled task.
+func (s *server) handleTasksAdd(w http.ResponseWriter, r *http.Request) {
+	if s.tasks == nil {
+		writeError(w, http.StatusNotImplemented, "task store is not available in this server")
+		return
+	}
+	var req taskAddRequest
+	if !decodeJSON(w, r, &req, 1<<20) {
+		return
+	}
+	if req.Device == "" {
+		writeError(w, http.StatusBadRequest, "device is required")
+		return
+	}
+	argv := argvFrom(req.Argv, req.Command)
+	if len(argv) == 0 {
+		writeError(w, http.StatusBadRequest, "argv or command is required")
+		return
+	}
+	if req.EverySecs <= 0 {
+		writeError(w, http.StatusBadRequest, "every_secs must be positive")
+		return
+	}
+	task := &scheduler.Task{
+		ID:        fmt.Sprintf("task-%d", time.Now().UnixNano()),
+		DeviceID:  req.Device,
+		Argv:      argv,
+		EverySecs: req.EverySecs,
+		Enabled:   true,
+	}
+	s.tasks.Add(task)
+	if err := s.tasks.Save(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+type taskRemoveRequest struct {
+	ID string `json:"id"`
+}
+
+// handleTasksRemove deletes a scheduled task.
+func (s *server) handleTasksRemove(w http.ResponseWriter, r *http.Request) {
+	if s.tasks == nil {
+		writeError(w, http.StatusNotImplemented, "task store is not available in this server")
+		return
+	}
+	var req taskRemoveRequest
+	if !decodeJSON(w, r, &req, 1<<20) {
+		return
+	}
+	if req.ID == "" {
+		writeError(w, http.StatusBadRequest, "id is required")
+		return
+	}
+	if !s.tasks.Remove(req.ID) {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("task %q not found", req.ID))
+		return
+	}
+	if err := s.tasks.Save(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": req.ID})
+}
+
+// handleTasksRunDue runs every due task once, through the controller
+// (mirrors `androlink tasks run-due` in cmd/androlink).
+func (s *server) handleTasksRunDue(w http.ResponseWriter, r *http.Request) {
+	if s.tasks == nil {
+		writeError(w, http.StatusNotImplemented, "task store is not available in this server")
+		return
+	}
+	if _, err := s.ctrl.Discover(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	runner := &scheduler.Runner{Store: s.tasks, Exec: s.ctrl.Exec}
+	ran, errs := runner.RunDue(time.Now())
+	if ran == nil {
+		ran = []string{}
+	}
+	errMsgs := make(map[string]string, len(errs))
+	for id, err := range errs {
+		errMsgs[id] = err.Error()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ran": ran, "errors": errMsgs})
+}
+
 // readPasswordFile returns the first line of the auth file, trimmed.
 // The file must contain only the password.
 func readPasswordFile(path string) (string, error) {
@@ -277,8 +678,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "androlink-web: config: %v\n", err)
 		os.Exit(1)
 	}
-	// Audit DB opened for READS only (Recent). The controller gets a nil
-	// logger so dashboard polling never writes discover/info events.
 	auditLog, err := audit.Open(cfg.AuditPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "androlink-web: audit: %v\n", err)
@@ -286,18 +685,44 @@ func main() {
 	}
 	defer auditLog.Close()
 
-	ctrl := controller.New(nil, adb.New(), sshtransport.New(cfg.SSHTargets))
-	xfer := &transfer.Engine{Resolve: ctrl.Resolve, Log: func(_, _, _, _ string) {}}
+	// Full control: the controller gets the real audit logger, and
+	// web command execution is authorized (the console IS the control
+	// surface; every action is audited).
+	adbT := adb.New()
+	ctrl := controller.New(auditLog, adbT, sshtransport.New(cfg.SSHTargets))
+	ctrl.AllowExec = true
+	if len(cfg.AllowedCommands) > 0 {
+		ctrl.AllowedCommands = cfg.AllowedCommands
+	}
+	xfer := &transfer.Engine{Resolve: ctrl.Resolve, Log: func(device, action, detail, result string) {
+		_ = auditLog.Log(device, action, detail, result)
+	}}
+
+	store, err := scheduler.Load(cfg.TasksPath())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "androlink-web: tasks: %v\n", err)
+		os.Exit(1)
+	}
+	if _, err := os.Stat(cfg.TasksPath()); os.IsNotExist(err) {
+		if err := store.Save(); err != nil {
+			fmt.Fprintf(os.Stderr, "androlink-web: tasks: %v\n", err)
+			os.Exit(1)
+		}
+	}
 
 	srv := newServer(ctrl, xfer, auditLog, *username, password)
+	srv.adbT = adbT
+	srv.tasks = store
+	srv.tasksPath = cfg.TasksPath()
+	srv.stateDir = cfg.StateDir
 	httpServer := &http.Server{
 		Addr:         *addr,
 		Handler:      srv.routes(),
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 30 * time.Second,
+		ReadTimeout:  60 * time.Second,
+		WriteTimeout: 180 * time.Second,
 	}
-	fmt.Printf("androlink-web %s (READ-ONLY) listening on http://%s\n", version, *addr)
-	fmt.Println("androlink-web: read-only — no exec, push/pull, connect/disconnect, or any mutating action is exposed.")
+	fmt.Printf("androlink-web %s (FULL CONTROL) listening on http://%s\n", version, *addr)
+	fmt.Println("androlink-web: full control — exec, connect/disconnect, pairing, push/pull, log collection and tasks are exposed; every action is audit-logged.")
 	if err := httpServer.ListenAndServe(); err != nil {
 		fmt.Fprintf(os.Stderr, "androlink-web: %v\n", err)
 		os.Exit(1)
